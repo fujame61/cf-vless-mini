@@ -75,10 +75,14 @@ async function serveVless(request) {
 	let stopped = false;
 	const inbound = new ReadableStream({
 		start(ctrl) {
-			server.addEventListener('message', ev => { if (!stopped) ctrl.enqueue(ev.data); });
-			server.addEventListener('close', () => { closeSafe(server); if (!stopped) { stopped = true; ctrl.close(); } });
-			server.addEventListener('error', err => { if (!stopped) { stopped = true; ctrl.error(err); } });
+			server.addEventListener('message', ev => {
+				console.log('DBG ws msg len=' + (ev.data && ev.data.byteLength !== undefined ? ev.data.byteLength : typeof ev.data));
+				if (!stopped) ctrl.enqueue(ev.data);
+			});
+			server.addEventListener('close', () => { console.log('DBG ws close'); closeSafe(server); if (!stopped) { stopped = true; ctrl.close(); } });
+			server.addEventListener('error', err => { console.log('DBG ws error ' + err); if (!stopped) { stopped = true; ctrl.error(err); } });
 			const early = b64urlToBytes(request.headers.get('sec-websocket-protocol') || '');
+			console.log('DBG stream start early=' + (early ? early.byteLength : 0));
 			if (early) ctrl.enqueue(early);
 		},
 		cancel() { stopped = true; closeSafe(server); },
@@ -89,6 +93,7 @@ async function serveVless(request) {
 
 	inbound.pipeTo(new WritableStream({
 		async write(chunk) {
+			console.log('DBG write chunk len=' + chunk.byteLength + ' hasSock=' + !!sock);
 			if (dnsMode && udpWrite) { udpWrite(chunk); return; }
 			if (sock) {
 				const w = sock.writable.getWriter();
@@ -97,6 +102,7 @@ async function serveVless(request) {
 				return;
 			}
 			const h = parseHeader(chunk);
+			console.log('DBG parsed ' + h.addr + ':' + h.port + ' udp=' + h.udp);
 			headBuf = new Uint8Array([h.ver, 0]);
 			const data = chunk.slice(h.dataOff);
 			if (h.udp) {
@@ -107,31 +113,40 @@ async function serveVless(request) {
 				return;
 			}
 			sock = await openTcp(h.addr, h.port, data, server, headBuf);
+			console.log('DBG openTcp done');
 		},
-		close() { /* done */ },
-		abort() { /* done */ },
-	})).catch(() => { closeSafe(server); });
+		close() { console.log('DBG inbound close'); },
+		abort() { console.log('DBG inbound abort'); },
+	})).catch((err) => {
+		console.log('DBG pipe err ' + (err && err.stack ? err.stack : String(err)));
+		try { server.send('WORKER-ERR: ' + (err && err.stack ? err.stack : String(err))); } catch { /* ignore */ }
+		closeSafe(server);
+	});
 
 	return new Response(null, { status: 101, webSocket: client });
 }
 
 async function openTcp(addr, port, firstData, ws, headBuf) {
 	async function tryConnect(host) {
+		console.log('DBG connecting ' + host + ':' + port);
 		const s = connect({ hostname: host, port });
 		const w = s.writable.getWriter();
 		await w.write(firstData);
+		console.log('DBG wrote firstData to ' + host);
 		w.releaseLock();
 		return s;
 	}
 	let s;
 	try {
 		s = await tryConnect(addr);
-	} catch {
+	} catch (e) {
+		console.log('DBG direct fail ' + e + ', trying fallback');
 		s = await tryConnect(FALLBACK_HOST);
 	}
 	let first = true;
 	s.readable.pipeTo(new WritableStream({
 		async write(chunk) {
+			console.log('DBG back chunk len=' + chunk.length + ' first=' + first);
 			if (ws.readyState !== 1) return;
 			if (first) {
 				first = false;
@@ -143,9 +158,9 @@ async function openTcp(addr, port, firstData, ws, headBuf) {
 				ws.send(chunk);
 			}
 		},
-		close() { /* done */ },
-		abort() { /* done */ },
-	})).catch(() => closeSafe(ws));
+		close() { console.log('DBG socket close'); },
+		abort() { console.log('DBG socket abort'); },
+	})).catch((e) => { console.log('DBG socket pipe err ' + e); closeSafe(ws); });
 	return s;
 }
 
