@@ -1,0 +1,186 @@
+import { connect } from 'cloudflare:sockets';
+
+const NODE_ID = '4de283c4-bb22-43af-bed3-1826a7c6f99a';
+const FALLBACK_HOST = 'proxyip.aliyun.fxxk.dedyn.io';
+
+export default {
+	async fetch(request) {
+		const upgrade = (request.headers.get('Upgrade') || '').toLowerCase();
+		if (upgrade !== 'websocket') {
+			return new Response('ok', { status: 200 });
+		}
+		return serveVless(request);
+	},
+};
+
+function b64urlToBytes(s) {
+	if (!s) return null;
+	try {
+		s = s.replace(/-/g, '+').replace(/_/g, '/');
+		const bin = atob(s);
+		const out = new Uint8Array(bin.length);
+		for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+		return out.buffer;
+	} catch {
+		return null;
+	}
+}
+
+function uuidText(bytes, off) {
+	const h = [...bytes.slice(off, off + 16)].map(b => b.toString(16).padStart(2, '0'));
+	return `${h[0]}${h[1]}${h[2]}${h[3]}-${h[4]}${h[5]}-${h[6]}${h[7]}-${h[8]}${h[9]}-${h[10]}${h[11]}${h[12]}${h[13]}${h[14]}${h[15]}`;
+}
+
+function parseHeader(buf) {
+	if (buf.byteLength < 24) throw new Error('short header');
+	const ver = new Uint8Array(buf.slice(0, 1))[0];
+	if (uuidText(new Uint8Array(buf), 1) !== NODE_ID) throw new Error('bad id');
+	const optLen = new Uint8Array(buf.slice(17, 18))[0];
+	const cmd = new Uint8Array(buf.slice(18 + optLen, 19 + optLen))[0];
+	if (cmd !== 1 && cmd !== 2) throw new Error('bad cmd ' + cmd);
+	const pOff = 19 + optLen;
+	const port = new DataView(buf.slice(pOff, pOff + 2)).getUint16(0);
+	const aType = new Uint8Array(buf.slice(pOff + 2, pOff + 3))[0];
+	let aOff = pOff + 3, addr = '';
+	if (aType === 1) {
+		addr = [...new Uint8Array(buf.slice(aOff, aOff + 4))].join('.');
+		aOff += 4;
+	} else if (aType === 2) {
+		const n = new Uint8Array(buf.slice(aOff, aOff + 1))[0];
+		addr = new TextDecoder().decode(buf.slice(aOff + 1, aOff + 1 + n));
+		aOff += 1 + n;
+	} else if (aType === 3) {
+		const dv = new DataView(buf.slice(aOff, aOff + 16));
+		const parts = [];
+		for (let i = 0; i < 8; i++) parts.push(dv.getUint16(i * 2).toString(16));
+		addr = parts.join(':');
+		aOff += 16;
+	} else {
+		throw new Error('bad addr type ' + aType);
+	}
+	return { ver, udp: cmd === 2, addr, port, dataOff: aOff };
+}
+
+function closeSafe(ws) {
+	try {
+		if (ws.readyState === 1 || ws.readyState === 2) ws.close();
+	} catch { /* ignore */ }
+}
+
+async function serveVless(request) {
+	const pair = new WebSocketPair();
+	const [client, server] = Object.values(pair);
+	server.accept();
+
+	let stopped = false;
+	const inbound = new ReadableStream({
+		start(ctrl) {
+			server.addEventListener('message', ev => { if (!stopped) ctrl.enqueue(ev.data); });
+			server.addEventListener('close', () => { closeSafe(server); if (!stopped) { stopped = true; ctrl.close(); } });
+			server.addEventListener('error', err => { if (!stopped) { stopped = true; ctrl.error(err); } });
+			const early = b64urlToBytes(request.headers.get('sec-websocket-protocol') || '');
+			if (early) ctrl.enqueue(early);
+		},
+		cancel() { stopped = true; closeSafe(server); },
+	});
+
+	let sock = null, udpWrite = null, dnsMode = false;
+	let headBuf = null;
+
+	inbound.pipeTo(new WritableStream({
+		async write(chunk) {
+			if (dnsMode && udpWrite) { udpWrite(chunk); return; }
+			if (sock) {
+				const w = sock.writable.getWriter();
+				await w.write(chunk);
+				w.releaseLock();
+				return;
+			}
+			const h = parseHeader(chunk);
+			headBuf = new Uint8Array([h.ver, 0]);
+			const data = chunk.slice(h.dataOff);
+			if (h.udp) {
+				if (h.port !== 53) throw new Error('udp only dns');
+				dnsMode = true;
+				udpWrite = await startDns(server, headBuf);
+				udpWrite(data);
+				return;
+			}
+			sock = await openTcp(h.addr, h.port, data, server, headBuf);
+		},
+		close() { /* done */ },
+		abort() { /* done */ },
+	})).catch(() => { closeSafe(server); });
+
+	return new Response(null, { status: 101, webSocket: client });
+}
+
+async function openTcp(addr, port, firstData, ws, headBuf) {
+	async function tryConnect(host) {
+		const s = connect({ hostname: host, port });
+		const w = s.writable.getWriter();
+		await w.write(firstData);
+		w.releaseLock();
+		return s;
+	}
+	let s;
+	try {
+		s = await tryConnect(addr);
+	} catch {
+		s = await tryConnect(FALLBACK_HOST);
+	}
+	let first = true;
+	s.readable.pipeTo(new WritableStream({
+		async write(chunk) {
+			if (ws.readyState !== 1) return;
+			if (first) {
+				first = false;
+				const merged = new Uint8Array(headBuf.length + chunk.length);
+				merged.set(headBuf, 0);
+				merged.set(chunk, headBuf.length);
+				ws.send(merged);
+			} else {
+				ws.send(chunk);
+			}
+		},
+		close() { /* done */ },
+		abort() { /* done */ },
+	})).catch(() => closeSafe(ws));
+	return s;
+}
+
+async function startDns(ws, headBuf) {
+	let sent = false;
+	const ts = new TransformStream({
+		transform(chunk, ctrl) {
+			let i = 0;
+			while (i + 2 <= chunk.byteLength) {
+				const n = new DataView(chunk.slice(i, i + 2)).getUint16(0);
+				ctrl.enqueue(new Uint8Array(chunk.slice(i + 2, i + 2 + n)));
+				i += 2 + n;
+			}
+		},
+	});
+	ts.readable.pipeTo(new WritableStream({
+		async write(q) {
+			const r = await fetch('https://1.1.1.1/dns-query', {
+				method: 'POST',
+				headers: { 'content-type': 'application/dns-message' },
+				body: q,
+			});
+			const buf = await r.arrayBuffer();
+			const len = new Uint8Array([(buf.byteLength >> 8) & 255, buf.byteLength & 255]);
+			if (ws.readyState !== 1) return;
+			const parts = sent ? [len, new Uint8Array(buf)] : [headBuf, len, new Uint8Array(buf)];
+			sent = true;
+			let total = 0;
+			for (const p of parts) total += p.length;
+			const merged = new Uint8Array(total);
+			let o = 0;
+			for (const p of parts) { merged.set(p, o); o += p.length; }
+			ws.send(merged);
+		},
+	})).catch(() => { /* done */ });
+	const w = ts.writable.getWriter();
+	return chunk => { w.write(chunk); };
+}
