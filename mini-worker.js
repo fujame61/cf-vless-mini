@@ -7,11 +7,40 @@ export default {
 	async fetch(request) {
 		const upgrade = (request.headers.get('Upgrade') || '').toLowerCase();
 		if (upgrade !== 'websocket') {
+			const url = new URL(request.url);
+			if (url.pathname === '/tcptest') return await tcpTest();
 			return new Response('ok', { status: 200 });
 		}
 		return serveVless(request);
 	},
 };
+
+async function tcpTest() {
+	const out = [];
+	try {
+		const r = await fetch('https://example.com/', { method: 'GET' });
+		out.push('fetch https example.com: status ' + r.status);
+	} catch (e) { out.push('fetch fail: ' + e); }
+	async function rawTest(host, port, payload) {
+		try {
+			const s = connect({ hostname: host, port });
+			const w = s.writable.getWriter();
+			await w.write(new TextEncoder().encode(payload));
+			w.releaseLock();
+			const reader = s.readable.getReader();
+			let timer;
+			const timeout = new Promise(res => { timer = setTimeout(() => res({ timeout: true }), 8000); });
+			const res = await Promise.race([reader.read(), timeout]);
+			clearTimeout(timer);
+			if (res.timeout) return 'tcp ' + host + ':' + port + ': TIMEOUT no data in 8s';
+			if (res.done) return 'tcp ' + host + ':' + port + ': CLOSED with no data';
+			return 'tcp ' + host + ':' + port + ': got ' + res.value.length + ' bytes head=' + new TextDecoder().decode(res.value.slice(0, 60)).replace(/\r/g, '\\r').replace(/\n/g, '\\n');
+		} catch (e) { return 'tcp ' + host + ':' + port + ' fail: ' + e; }
+	}
+	out.push(await rawTest('example.com', 80, 'GET / HTTP/1.0\r\nHost: example.com\r\n\r\n'));
+	out.push(await rawTest('example.com', 443, 'GET / HTTP/1.0\r\nHost: example.com\r\n\r\n'));
+	return new Response(out.join('\n'), { status: 200 });
+}
 
 function b64urlToBytes(s) {
 	if (!s) return null;
