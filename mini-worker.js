@@ -22,20 +22,31 @@ async function tcpTest() {
 		out.push('fetch https example.com: status ' + r.status);
 	} catch (e) { out.push('fetch fail: ' + e); }
 	async function rawTest(host, port, payload) {
-		try {
-			const s = connect({ hostname: host, port });
-			const w = s.writable.getWriter();
-			await w.write(new TextEncoder().encode(payload));
-			w.releaseLock();
-			const reader = s.readable.getReader();
-			let timer;
-			const timeout = new Promise(res => { timer = setTimeout(() => res({ timeout: true }), 8000); });
-			const res = await Promise.race([reader.read(), timeout]);
-			clearTimeout(timer);
-			if (res.timeout) return 'tcp ' + host + ':' + port + ': TIMEOUT no data in 8s';
-			if (res.done) return 'tcp ' + host + ':' + port + ': CLOSED with no data';
-			return 'tcp ' + host + ':' + port + ': got ' + res.value.length + ' bytes head=' + new TextDecoder().decode(res.value.slice(0, 60)).replace(/\r/g, '\\r').replace(/\n/g, '\\n');
-		} catch (e) { return 'tcp ' + host + ':' + port + ' fail: ' + e; }
+		let lastErr = null;
+		for (let i = 0; i < 5; i++) {
+			try {
+				const s = connect({ hostname: host, port });
+				await Promise.race([
+					s.opened,
+					new Promise((_, rej) => setTimeout(() => rej(new Error('opened timeout')), 5000)),
+				]);
+				const w = s.writable.getWriter();
+				await w.write(new TextEncoder().encode(payload));
+				w.releaseLock();
+				const reader = s.readable.getReader();
+				let timer;
+				const timeout = new Promise(res => { timer = setTimeout(() => res({ timeout: true }), 8000); });
+				const res = await Promise.race([reader.read(), timeout]);
+				clearTimeout(timer);
+				if (res.timeout) return 'tcp ' + host + ':' + port + ': TIMEOUT no data in 8s (attempt ' + (i + 1) + ')';
+				if (res.done) return 'tcp ' + host + ':' + port + ': CLOSED with no data (attempt ' + (i + 1) + ')';
+				return 'tcp ' + host + ':' + port + ': got ' + res.value.length + ' bytes head=' + new TextDecoder().decode(res.value.slice(0, 60)).replace(/\r/g, '\\r').replace(/\n/g, '\\n') + ' (attempt ' + (i + 1) + ')';
+			} catch (e) {
+				lastErr = e;
+				await new Promise(r => setTimeout(r, 150));
+			}
+		}
+		return 'tcp ' + host + ':' + port + ' fail after retries: ' + lastErr;
 	}
 	out.push(await rawTest('example.com', 80, 'GET / HTTP/1.0\r\nHost: example.com\r\n\r\n'));
 	out.push(await rawTest('example.com', 443, 'GET / HTTP/1.0\r\nHost: example.com\r\n\r\n'));
@@ -157,16 +168,30 @@ async function serveVless(request) {
 
 async function openTcp(addr, port, firstData, ws, headBuf) {
 	async function tryConnect(host) {
-		console.log('DBG connecting ' + host + ':' + port);
-		const s = connect({ hostname: host, port });
-		const w = s.writable.getWriter();
-		await w.write(firstData);
-		console.log('DBG wrote firstData to ' + host);
-		w.releaseLock();
-		return s;
+		let lastErr = null;
+		for (let i = 0; i < 8; i++) {
+			try {
+				const s = connect({ hostname: host, port });
+				await Promise.race([
+					s.opened,
+					new Promise((_, rej) => setTimeout(() => rej(new Error('opened timeout')), 5000)),
+				]);
+				const w = s.writable.getWriter();
+				await w.write(firstData);
+				console.log('DBG wrote firstData to ' + host + ' attempt=' + (i + 1));
+				w.releaseLock();
+				return s;
+			} catch (e) {
+				lastErr = e;
+				console.log('DBG connect attempt ' + (i + 1) + ' to ' + host + ' fail: ' + e);
+				await new Promise(r => setTimeout(r, 150));
+			}
+		}
+		throw lastErr;
 	}
 	let s;
 	try {
+		console.log('DBG connecting ' + addr + ':' + port);
 		s = await tryConnect(addr);
 	} catch (e) {
 		console.log('DBG direct fail ' + e + ', trying fallback');
