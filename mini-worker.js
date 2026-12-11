@@ -1,7 +1,7 @@
 import { connect } from 'cloudflare:sockets';
 
 const NODE_ID = '4de283c4-bb22-43af-bed3-1826a7c6f99a';
-const FALLBACK_HOST = 'proxyip.aliyun.fxxk.dedyn.io';
+const FALLBACK_HOSTS = ['8.221.126.227', '47.245.131.215', 'proxyip.aliyun.fxxk.dedyn.io'];
 
 export default {
 	async fetch(request) {
@@ -167,9 +167,9 @@ async function serveVless(request) {
 }
 
 async function openTcp(addr, port, firstData, ws, headBuf) {
-	async function tryConnect(host) {
+	async function tryConnect(host, tries) {
 		let lastErr = null;
-		for (let i = 0; i < 8; i++) {
+		for (let i = 0; i < tries; i++) {
 			try {
 				const s = connect({ hostname: host, port });
 				await Promise.race([
@@ -178,25 +178,30 @@ async function openTcp(addr, port, firstData, ws, headBuf) {
 				]);
 				const w = s.writable.getWriter();
 				await w.write(firstData);
-				console.log('DBG wrote firstData to ' + host + ' attempt=' + (i + 1));
+				console.log('DBG wrote firstData via ' + host + ' attempt=' + (i + 1));
 				w.releaseLock();
 				return s;
 			} catch (e) {
 				lastErr = e;
 				console.log('DBG connect attempt ' + (i + 1) + ' to ' + host + ' fail: ' + e);
-				await new Promise(r => setTimeout(r, 150));
+				await new Promise(r => setTimeout(r, 100));
 			}
 		}
 		throw lastErr;
 	}
-	let s;
-	try {
-		console.log('DBG connecting ' + addr + ':' + port);
-		s = await tryConnect(addr);
-	} catch (e) {
-		console.log('DBG direct fail ' + e + ', trying fallback');
-		s = await tryConnect(FALLBACK_HOST);
+	const candidates = [addr, ...FALLBACK_HOSTS];
+	let s = null, lastErr = null;
+	for (const host of candidates) {
+		try {
+			console.log('DBG connecting ' + host + ':' + port);
+			s = await tryConnect(host, host === addr ? 3 : 3);
+			break;
+		} catch (e) {
+			lastErr = e;
+			console.log('DBG candidate ' + host + ' exhausted: ' + e);
+		}
 	}
+	if (!s) throw lastErr || new Error('all candidates failed');
 	let first = true;
 	s.readable.pipeTo(new WritableStream({
 		async write(chunk) {
